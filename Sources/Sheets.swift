@@ -29,7 +29,7 @@ struct NewSkillSheet: View {
                     .textFieldStyle(.roundedBorder)
 
                 Section(store.s("创建后立即启用到", "Link immediately to")) {
-                    ForEach(store.targets) { target in
+                    ForEach(store.sidebarTargets) { target in
                         Toggle(isOn: Binding(
                             get: { selectedTargets.contains(target.id) },
                             set: { on in
@@ -37,10 +37,15 @@ struct NewSkillSheet: View {
                                 else { selectedTargets.remove(target.id) }
                             }
                         )) {
-                            Label(store.targetDisplayName(target), systemImage: target.icon)
-                            Text(target.shortPath)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                TargetIconView(target: target, size: 16)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(store.targetDisplayName(target))
+                                    Text(target.shortPath)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
                         }
                     }
                 }
@@ -65,7 +70,7 @@ struct NewSkillSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(width: 500, height: 520)
     }
 }
 
@@ -82,8 +87,8 @@ struct AddTargetSheet: View {
                 .font(.title2.weight(.semibold))
 
             Text(store.s(
-                "例如某项目的 .cursor/skills 或 .claude/skills 目录。添加后可在每个 Skill 详情页一键启停软链接。",
-                "Add a project’s .cursor/skills or .claude/skills folder to toggle skill symlinks per project."
+                "例如某项目的 .cursor/skills、.claude/skills 或 .agents/skills 目录。添加后会自动匹配对应品牌图标，并可按项目一键启停软链接。",
+                "Add a project’s .cursor/skills, .claude/skills, or .agents/skills folder to toggle skill symlinks per project."
             ))
             .font(.callout)
             .foregroundStyle(.secondary)
@@ -124,6 +129,7 @@ struct AddTargetSheet: View {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
         panel.prompt = store.s("选择 Skills 目录", "Select Skills Folder")
         if panel.runModal() == .OK, let url = panel.url {
             path = url.path

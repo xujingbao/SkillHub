@@ -2,8 +2,8 @@
 set -euo pipefail
 
 APP_NAME="SkillHub"
-VERSION="${VERSION:-0.1.0}"
-BUILD_NUM="${BUILD_NUM:-1}"
+VERSION="${VERSION:-0.1.1}"
+BUILD_NUM="${BUILD_NUM:-2}"
 ICON_NAME="AppIconGoldV3"
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$ROOT_DIR/build"
@@ -20,6 +20,11 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 echo "Generating $ICON_NAME.icns..."
 swift "$ROOT_DIR/make-icon.swift" "$ICONSET_DIR"
 iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/$ICON_NAME.icns"
+
+if [ -d "$ROOT_DIR/Resources/AgentLogos" ]; then
+  cp "$ROOT_DIR/Resources/AgentLogos/"*.png "$RESOURCES_DIR/"
+  cp "$ROOT_DIR/Resources/AgentLogos/AgentLogos-LICENSE.txt" "$RESOURCES_DIR/"
+fi
 
 echo "Compiling $APP_NAME $VERSION..."
 swiftc \

@@ -6,6 +6,9 @@ struct SkillTarget: Identifiable, Codable, Hashable {
     var path: String
     var isBuiltIn: Bool
     var icon: String
+    var brand: AgentBrandKind?
+    var isDetected: Bool = true
+    var detectionNote: String = ""
 
     var expandedURL: URL {
         URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
@@ -21,23 +24,24 @@ struct SkillTarget: Identifiable, Codable, Hashable {
 }
 
 enum LinkState: Equatable, Hashable {
-    case linked        // Symlink pointing to canonical store
+    case linked              // Symlink pointing to canonical store
     case linkedOther(String) // Symlink pointing somewhere else
-    case independent   // Real directory (not a symlink)
-    case missing       // Not present
+    case independent         // Real directory (not a symlink)
+    case missing             // Not present
 }
 
 struct SkillItem: Identifiable, Hashable {
-    var id: String { name }
+    var id: String
     var name: String
     var description: String
     var folderURL: URL
     var skillFileURL: URL
-    var isCanonical: Bool          // Lives in ~/.agents_skills/<name>
-    var sourceTargetName: String   // e.g. "统一库" or "Antigravity"
-    var extraFiles: [String]       // Companion files/folders beside SKILL.md
+    var isCanonical: Bool
+    var sourceTargetName: String
+    var sourceBrand: AgentBrandKind?
+    var extraFiles: [String]
     var lastModified: Date?
-    var targetStates: [String: LinkState] // target.id -> LinkState
+    var targetStates: [String: LinkState]
 
     var activeLinkCount: Int {
         targetStates.values.filter {

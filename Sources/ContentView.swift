@@ -8,7 +8,7 @@ struct ContentView: View {
     var body: some View {
         NavigationSplitView {
             SidebarView()
-                .navigationSplitViewColumnWidth(min: 240, ideal: 270, max: 340)
+                .navigationSplitViewColumnWidth(min: 250, ideal: 280, max: 360)
         } detail: {
             VStack(spacing: 0) {
                 if let err = store.errorMessage {
@@ -32,7 +32,7 @@ struct ContentView: View {
                 }
             }
         }
-        .searchable(text: $store.searchText, placement: .sidebar, prompt: store.s("搜索 Skill…", "Search skills…"))
+        .searchable(text: $store.searchText, placement: .sidebar, prompt: store.s("搜索 Skill 或来源…", "Search skills or agents…"))
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 if case .available(let version, let url) = updates.state {
@@ -43,6 +43,21 @@ struct ContentView: View {
                     }
                     .help(store.s("下载 SkillHub \(version)", "Download SkillHub \(version)"))
                 }
+
+                Button {
+                    store.settingsTab = .agents
+                    openWindow(id: "skillhub-settings")
+                    NSApp.activate(ignoringOtherApps: true)
+                } label: {
+                    Label(
+                        store.s("已检测 \(store.detectedAgentCount)", "\(store.detectedAgentCount) Agents"),
+                        systemImage: "cpu"
+                    )
+                }
+                .help(store.s(
+                    "本机已检测到 \(store.detectedAgentCount)/\(store.builtInAgentTargets.count) 款 AI Agent",
+                    "Detected \(store.detectedAgentCount)/\(store.builtInAgentTargets.count) local AI agents"
+                ))
 
                 Button {
                     store.isShowingAddTargetSheet = true
@@ -59,11 +74,11 @@ struct ContentView: View {
                 .help(store.s("新建 Skill (⌘N)", "New Skill (⌘N)"))
 
                 Button {
-                    store.refresh()
+                    store.rescanAgentsAndSkills()
                 } label: {
                     Label(store.s("刷新", "Refresh"), systemImage: "arrow.clockwise")
                 }
-                .help(store.s("重新扫描磁盘 (⌘R)", "Rescan folders (⌘R)"))
+                .help(store.s("重新检测 Agent 与磁盘目录 (⌘R)", "Rescan agents & folders (⌘R)"))
 
                 Button {
                     store.settingsTab = .general
@@ -113,15 +128,21 @@ struct SidebarView: View {
                 }
             }
 
-            Section(store.s("已管理目标目录", "Target Directories")) {
-                ForEach(store.targets) { target in
+            Section {
+                ForEach(store.sidebarTargets) { target in
                     HStack(spacing: 8) {
-                        Image(systemName: target.icon)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 16)
+                        TargetIconView(target: target, size: 17, dimmed: !target.isDetected)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(store.targetDisplayName(target))
-                                .font(.callout)
+                            HStack(spacing: 5) {
+                                Text(store.targetDisplayName(target))
+                                    .font(.callout)
+                                    .lineLimit(1)
+                                if target.isBuiltIn && !target.isDetected {
+                                    Text(store.s("未安装", "Not Found"))
+                                        .font(.system(size: 9, weight: .medium))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
                             Text(target.shortPath)
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
@@ -141,6 +162,20 @@ struct SidebarView: View {
                         }
                     }
                     .padding(.vertical, 2)
+                }
+            } header: {
+                HStack {
+                    Text(store.s(
+                        "已检测 Agent（\(store.detectedAgentCount)/\(store.builtInAgentTargets.count)）",
+                        "Agents (\(store.detectedAgentCount)/\(store.builtInAgentTargets.count))"
+                    ))
+                    Spacer()
+                    Button(store.showAllAgents ? store.s("仅已检测", "Detected") : store.s("全部", "All")) {
+                        store.showAllAgents.toggle()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                 }
             }
         }
@@ -168,13 +203,17 @@ struct SkillRow: View {
                         .foregroundStyle(skill.activeLinkCount > 0 ? Color.accentColor : Color.secondary)
                         .clipShape(Capsule())
                 } else {
-                    Text(store.s("待归集", "Uncollected"))
-                        .font(.caption2.weight(.medium))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.orange.opacity(0.18))
-                        .foregroundStyle(.orange)
-                        .clipShape(Capsule())
+                    HStack(spacing: 4) {
+                        BrandBadgeIcon(brand: skill.sourceBrand, size: 11)
+                        Text(skill.sourceTargetName)
+                            .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.15))
+                    .foregroundStyle(.orange)
+                    .clipShape(Capsule())
                 }
             }
             if !skill.description.isEmpty {
@@ -183,10 +222,11 @@ struct SkillRow: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             } else {
-                Text(skill.isCanonical ? "\(store.canonicalShortPath)/\(skill.name)" : skill.sourceTargetName)
+                Text(skill.isCanonical ? "\(store.canonicalShortPath)/\(skill.name)" : skill.folderURL.path)
                     .font(.caption)
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
         }
         .padding(.vertical, 2)
@@ -259,12 +299,12 @@ struct SkillDetailView: View {
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.green)
                     } else {
-                        Label(
-                            store.s("独立目录 · \(skill.sourceTargetName)", "Standalone · \(skill.sourceTargetName)"),
-                            systemImage: "exclamationmark.triangle.fill"
-                        )
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.orange)
+                        HStack(spacing: 5) {
+                            BrandBadgeIcon(brand: skill.sourceBrand, size: 13)
+                            Text(store.s("独立目录 · \(skill.sourceTargetName)", "Standalone · \(skill.sourceTargetName)"))
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.orange)
+                        }
                     }
                     if isDirty {
                         Text(store.s("未保存", "Unsaved"))
@@ -344,12 +384,31 @@ struct SkillDetailView: View {
     }
 
     private var targetsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(store.s("多端软链接状态", "Symlink Targets"))
-                .font(.headline)
+        let shownTargets = store.visibleTargets(for: skill)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(store.s("多端软链接状态", "Symlink Targets"))
+                    .font(.headline)
+                Text(store.s(
+                    "（已检测 \(store.detectedAgentCount)/\(store.builtInAgentTargets.count) 个 Agent）",
+                    "(\(store.detectedAgentCount)/\(store.builtInAgentTargets.count) agents detected)"
+                ))
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                Spacer()
+                Button(
+                    store.showAllAgents
+                        ? store.s("仅显示已检测 Agent", "Show Detected Only")
+                        : store.s("显示全部 \(store.builtInAgentTargets.count) 个 Agent", "Show All \(store.builtInAgentTargets.count) Agents")
+                ) {
+                    store.showAllAgents.toggle()
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+            }
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 10)], spacing: 10) {
-                ForEach(store.targets) { target in
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 265), spacing: 10)], spacing: 10) {
+                ForEach(shownTargets) { target in
                     let state = skill.targetStates[target.id] ?? .missing
                     TargetToggleCard(
                         title: store.targetDisplayName(target),
@@ -369,14 +428,16 @@ struct SkillDetailView: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(store.s("附属文件 / 目录", "Companion Files"))
                 .font(.headline)
-            HStack(spacing: 8) {
-                ForEach(skill.extraFiles, id: \.self) { file in
-                    Label(file, systemImage: "doc.fill")
-                        .font(.caption)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.secondary.opacity(0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(skill.extraFiles, id: \.self) { file in
+                        Label(file, systemImage: "doc.fill")
+                            .font(.caption)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.secondary.opacity(0.12))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
                 }
             }
         }
@@ -443,7 +504,11 @@ struct TargetToggleCard: View {
         case .linked: return chinese ? "已链接" : "Linked"
         case .linkedOther: return chinese ? "外部链接" : "External"
         case .independent: return chinese ? "独立副本" : "Copy"
-        case .missing: return chinese ? "未启用" : "Off"
+        case .missing:
+            if target.isBuiltIn && !target.isDetected {
+                return chinese ? "未检测到" : "Not Installed"
+            }
+            return chinese ? "未启用" : "Off"
         }
     }
 
@@ -458,10 +523,12 @@ struct TargetToggleCard: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: target.icon)
-                .font(.title3)
-                .foregroundStyle(isLinked ? Color.green : Color.secondary)
-                .frame(width: 24)
+            TargetIconView(
+                target: target,
+                size: 22,
+                dimmed: !isLinked && target.isBuiltIn && !target.isDetected
+            )
+            .frame(width: 26, height: 26)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {

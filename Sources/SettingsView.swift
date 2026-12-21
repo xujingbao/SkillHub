@@ -11,12 +11,16 @@ struct SettingsWindowView: View {
                 .tag(SettingsTab.general)
                 .tabItem { Label(store.s("设置", "Settings"), systemImage: "gearshape") }
 
+            agentsPage
+                .tag(SettingsTab.agents)
+                .tabItem { Label(store.s("Agent 检测", "Agents"), systemImage: "cpu") }
+
             aboutPage
                 .id(aboutEntry)
                 .tag(SettingsTab.about)
                 .tabItem { Label(store.s("关于", "About"), systemImage: "info.circle") }
         }
-        .frame(width: 500, height: 590)
+        .frame(width: 540, height: 610)
         .preferredColorScheme(store.theme.colorScheme)
         .onAppear {
             store.theme.apply()
@@ -42,6 +46,7 @@ struct SettingsWindowView: View {
                     Text(store.s("亮色", "Light")).tag(ThemeChoice.light)
                     Text(store.s("暗色", "Dark")).tag(ThemeChoice.dark)
                 }
+                Toggle(store.s("显示未安装的 Agent 目录", "Show uninstalled agents"), isOn: $store.showAllAgents)
             }
 
             Section {
@@ -76,29 +81,30 @@ struct SettingsWindowView: View {
             }
 
             Section {
-                ForEach(store.targets) { target in
-                    HStack(spacing: 10) {
-                        Image(systemName: target.icon)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 18)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(store.targetDisplayName(target))
-                            Text(target.shortPath)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                        Spacer()
-                        Button {
-                            store.revealInFinder(target.expandedURL)
-                        } label: {
-                            Image(systemName: "folder")
-                        }
-                        .buttonStyle(.borderless)
-                        .help(store.s("在访达中显示", "Show in Finder"))
+                if store.customProjectTargets.isEmpty {
+                    Text(store.s("尚未添加项目级 Skills 目录。", "No project-level skills folders added yet."))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(store.customProjectTargets) { target in
+                        HStack(spacing: 10) {
+                            TargetIconView(target: target, size: 18)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(target.name)
+                                Text(target.shortPath)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer()
+                            Button {
+                                store.revealInFinder(target.expandedURL)
+                            } label: {
+                                Image(systemName: "folder")
+                            }
+                            .buttonStyle(.borderless)
 
-                        if !target.isBuiltIn {
                             Button {
                                 store.removeCustomTarget(target)
                             } label: {
@@ -106,7 +112,6 @@ struct SettingsWindowView: View {
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.borderless)
-                            .help(store.s("移除此目录（不删除磁盘文件）", "Remove from list (keeps files on disk)"))
                         }
                     }
                 }
@@ -115,7 +120,7 @@ struct SettingsWindowView: View {
                 }
                 .controlSize(.small)
             } header: {
-                Text(store.s("目标目录", "Target Directories"))
+                Text(store.s("项目目录", "Project Directories"))
             }
 
             Section {
@@ -125,6 +130,85 @@ struct SettingsWindowView: View {
                     "从 uecstudio.com 检查新版本，不收集任何本地文件信息。",
                     "Checks uecstudio.com for new releases. Local skill files never leave your Mac."
                 ))
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var agentsPage: some View {
+        Form {
+            Section {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(store.s(
+                            "已检测到 \(store.detectedAgentCount) / \(store.builtInAgentTargets.count) 款 AI Agent",
+                            "Detected \(store.detectedAgentCount) of \(store.builtInAgentTargets.count) AI Agents"
+                        ))
+                        .font(.headline)
+                        Text(store.s(
+                            "通过本地应用包（/Applications）、命令行与配置目录自动识别。",
+                            "Automatically detected via /Applications bundles, CLI binaries, and config folders."
+                        ))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(store.s("重新检测", "Rescan")) {
+                        store.rescanAgentsAndSkills()
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            Section(store.s("支持的 Agent 列表", "Supported Agents")) {
+                ForEach(store.builtInAgentTargets) { target in
+                    let count = store.skillCount(in: target)
+                    HStack(spacing: 10) {
+                        TargetIconView(target: target, size: 22, dimmed: !target.isDetected)
+                            .frame(width: 26, height: 26)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(store.targetShortAgentName(target))
+                                    .font(.callout.weight(.medium))
+                                Text(target.isDetected ? store.s("已检测", "Detected") : store.s("未安装", "Not Found"))
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background((target.isDetected ? Color.green : Color.secondary).opacity(0.16))
+                                    .foregroundStyle(target.isDetected ? .green : .secondary)
+                                    .clipShape(Capsule())
+                                if count > 0 {
+                                    Text(store.s("\(count) 个 Skill", "\(count) skills"))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Text(target.shortPath)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                            if !target.detectionNote.isEmpty {
+                                Text(target.detectionNote)
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        Spacer()
+
+                        if target.isDetected {
+                            Button {
+                                store.revealInFinder(target.expandedURL)
+                            } label: {
+                                Image(systemName: "folder")
+                            }
+                            .buttonStyle(.borderless)
+                            .help(store.s("在访达中显示", "Show in Finder"))
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
             }
         }
         .formStyle(.grouped)
@@ -170,21 +254,24 @@ struct SettingsWindowView: View {
 
             RisingLines(paragraphs: store.chinese ? chineseMeaning : englishMeaning)
                 .frame(maxWidth: 390)
-                .padding(.top, 14)
+                .padding(.top, 12)
 
             HStack(spacing: 14) {
                 Link(store.s("网站主页", "Website"), destination: URL(string: "https://uecstudio.com/skillhub/")!)
                 Text("·")
                     .foregroundStyle(.tertiary)
                 Link("GitHub", destination: URL(string: "https://github.com/xujingbao/SkillHub")!)
+                Text("·")
+                    .foregroundStyle(.tertiary)
+                Link("Lobe Icons", destination: URL(string: "https://github.com/lobehub/lobe-icons")!)
             }
             .font(.callout)
-            .padding(.top, 10)
+            .padding(.top, 8)
 
             Text("© 2026 UEC Studio")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-                .padding(.top, 6)
+                .padding(.top, 4)
 
             Spacer(minLength: 0)
         }
@@ -218,7 +305,7 @@ struct SettingsWindowView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.1"
     }
 
     private func chooseCanonicalFolder() {

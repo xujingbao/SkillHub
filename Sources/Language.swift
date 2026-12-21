@@ -57,5 +57,6 @@ enum ThemeChoice: String, CaseIterable, Identifiable {
 
 enum SettingsTab: String, Hashable {
     case general
+    case agents
     case about
 }

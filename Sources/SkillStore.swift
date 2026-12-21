@@ -15,8 +15,13 @@ final class SkillStore: ObservableObject {
     @Published var errorMessage: String?
     @Published var isShowingNewSkillSheet: Bool = false
     @Published var isShowingAddTargetSheet: Bool = false
-    @Published var isShowingSettingsWindow: Bool = false
     @Published var settingsTab: SettingsTab = .general
+
+    @Published var showAllAgents: Bool {
+        didSet {
+            UserDefaults.standard.set(showAllAgents, forKey: Self.showAllAgentsKey)
+        }
+    }
 
     @Published var languageChoice: LanguageChoice {
         didSet {
@@ -45,11 +50,13 @@ final class SkillStore: ObservableObject {
     private static let canonicalPathKey = "skillhub.canonicalPath"
     private static let languageKey = "skillhub.language"
     private static let autoUpdateKey = "skillhub.autoCheckUpdates"
+    private static let showAllAgentsKey = "skillhub.showAllAgents"
     private let fm = FileManager.default
 
     init() {
         self.languageChoice = LanguageChoice(rawValue: UserDefaults.standard.string(forKey: Self.languageKey) ?? "") ?? .system
         self.theme = ThemeChoice.stored
+        self.showAllAgents = UserDefaults.standard.bool(forKey: Self.showAllAgentsKey)
         if UserDefaults.standard.object(forKey: Self.autoUpdateKey) == nil {
             self.autoCheckUpdates = true
         } else {
@@ -110,20 +117,55 @@ final class SkillStore: ObservableObject {
     }
 
     func targetDisplayName(_ target: SkillTarget) -> String {
-        switch target.id {
-        case "antigravity-global": return s("Antigravity（全局）", "Antigravity (Global)")
-        case "cursor-global": return s("Cursor（全局）", "Cursor (Global)")
-        case "claude-global": return s("Claude Code（全局）", "Claude Code (Global)")
-        case "codex-global": return s("Codex（全局）", "Codex (Global)")
-        default: return target.name
+        if target.isBuiltIn {
+            if let spec = AgentDetector.specs.first(where: { $0.id == target.id }) {
+                return chinese ? "\(spec.zhName)（全局）" : "\(spec.enName) (Global)"
+            }
         }
+        return target.name
+    }
+
+    func targetShortAgentName(_ target: SkillTarget) -> String {
+        if target.isBuiltIn, let spec = AgentDetector.specs.first(where: { $0.id == target.id }) {
+            return chinese ? spec.zhName : spec.enName
+        }
+        return target.name
+    }
+
+    var builtInAgentTargets: [SkillTarget] {
+        targets.filter(\.isBuiltIn)
+    }
+
+    var customProjectTargets: [SkillTarget] {
+        targets.filter { !$0.isBuiltIn }
+    }
+
+    var detectedAgentCount: Int {
+        builtInAgentTargets.filter(\.isDetected).count
+    }
+
+    func visibleTargets(for skill: SkillItem? = nil) -> [SkillTarget] {
+        targets.filter { target in
+            if !target.isBuiltIn { return true }
+            if showAllAgents || target.isDetected { return true }
+            if let skill, let state = skill.targetStates[target.id], state != .missing {
+                return true
+            }
+            return false
+        }
+    }
+
+    var sidebarTargets: [SkillTarget] {
+        showAllAgents ? targets : targets.filter { !$0.isBuiltIn || $0.isDetected }
     }
 
     var filteredSkills: [SkillItem] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return skills }
         return skills.filter {
-            $0.name.lowercased().contains(q) || $0.description.lowercased().contains(q)
+            $0.name.lowercased().contains(q)
+                || $0.description.lowercased().contains(q)
+                || $0.sourceTargetName.lowercased().contains(q)
         }
     }
 
@@ -140,53 +182,26 @@ final class SkillStore: ObservableObject {
         return skills.first { $0.id == id }
     }
 
-    // MARK: - Targets
+    // MARK: - Targets & Detection
 
-    private func builtInTargets() -> [SkillTarget] {
-        let home = fm.homeDirectoryForCurrentUser.path
-        return [
-            SkillTarget(
-                id: "antigravity-global",
-                name: "Antigravity（全局）",
-                path: "\(home)/.gemini/config/skills",
-                isBuiltIn: true,
-                icon: "sparkles"
-            ),
-            SkillTarget(
-                id: "cursor-global",
-                name: "Cursor（全局）",
-                path: "\(home)/.cursor/skills",
-                isBuiltIn: true,
-                icon: "cursorarrow.rays"
-            ),
-            SkillTarget(
-                id: "claude-global",
-                name: "Claude Code（全局）",
-                path: "\(home)/.claude/skills",
-                isBuiltIn: true,
-                icon: "terminal"
-            ),
-            SkillTarget(
-                id: "codex-global",
-                name: "Codex（全局）",
-                path: "\(home)/.codex/skills",
-                isBuiltIn: true,
-                icon: "chevron.left.forwardslash.chevron.right"
-            )
-        ]
-    }
-
-    private func loadTargets() {
-        let builtIns = builtInTargets()
+    func loadTargets() {
+        let detectedBuiltIns = AgentDetector.detectAll()
+        var customList: [SkillTarget] = []
         if let data = UserDefaults.standard.data(forKey: Self.customTargetsKey),
            let saved = try? JSONDecoder().decode([SkillTarget].self, from: data) {
-            let uniqueSaved = saved.filter { item in
-                !builtIns.contains { $0.path == item.path }
+            customList = saved.compactMap { item in
+                if detectedBuiltIns.contains(where: { $0.path == item.path }) {
+                    return nil
+                }
+                var updated = item
+                if updated.brand == nil {
+                    updated.brand = AgentDetector.inferBrand(forProjectPath: updated.path)
+                }
+                updated.isDetected = fm.fileExists(atPath: updated.expandedURL.path)
+                return updated
             }
-            targets = builtIns + uniqueSaved
-        } else {
-            targets = builtIns
         }
+        targets = detectedBuiltIns + customList
     }
 
     private func saveCustomTargets() {
@@ -205,12 +220,16 @@ final class SkillStore: ObservableObject {
         }
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalName = cleanName.isEmpty ? URL(fileURLWithPath: expanded).lastPathComponent : cleanName
+        let inferredBrand = AgentDetector.inferBrand(forProjectPath: expanded)
         let target = SkillTarget(
             id: "custom-\(UUID().uuidString.prefix(8))",
             name: finalName,
             path: expanded,
             isBuiltIn: false,
-            icon: "folder.badge.gearshape"
+            icon: "folder.badge.gearshape",
+            brand: inferredBrand,
+            isDetected: true,
+            detectionNote: ""
         )
         targets.append(target)
         saveCustomTargets()
@@ -226,6 +245,15 @@ final class SkillStore: ObservableObject {
         showStatus(s("已移除目标目录：\(target.name)（未删除磁盘文件）", "Removed target: \(target.name) (files kept on disk)"))
     }
 
+    func rescanAgentsAndSkills() {
+        loadTargets()
+        refresh()
+        showStatus(s(
+            "已检测 \(detectedAgentCount)/\(builtInAgentTargets.count) 个 AI Agent",
+            "Detected \(detectedAgentCount)/\(builtInAgentTargets.count) AI agents"
+        ))
+    }
+
     // MARK: - Scanning
 
     func ensureCanonicalDirectory() {
@@ -236,45 +264,71 @@ final class SkillStore: ObservableObject {
 
     func refresh() {
         ensureCanonicalDirectory()
-        var discovered: [String: SkillItem] = [:]
+        // Refresh agent detection each scan (<2ms)
+        let detectedBuiltIns = AgentDetector.detectAll()
+        let custom = targets.filter { !$0.isBuiltIn }.map { item -> SkillTarget in
+            var copy = item
+            if copy.brand == nil {
+                copy.brand = AgentDetector.inferBrand(forProjectPath: copy.path)
+            }
+            copy.isDetected = fm.fileExists(atPath: copy.expandedURL.path)
+            return copy
+        }
+        targets = detectedBuiltIns + custom
+
+        var items: [SkillItem] = []
+        var canonicalNames: Set<String> = []
 
         // 1. Canonical skills
         for folder in listSubdirectories(in: canonicalURL) {
             let name = folder.lastPathComponent
+            if name.contains(".bak-") { continue }
             let skillFile = folder.appendingPathComponent("SKILL.md")
             guard fm.fileExists(atPath: skillFile.path) else { continue }
             let item = buildSkillItem(
+                id: "canonical:\(name)",
                 folder: folder,
                 name: name,
                 isCanonical: true,
-                sourceTargetName: s("统一库", "Library")
+                sourceTargetName: s("统一库", "Library"),
+                sourceBrand: nil
             )
-            discovered[name] = item
+            items.append(item)
+            canonicalNames.insert(name)
         }
 
         // 2. Real (non-symlink) skills sitting directly in target directories
+        var seenStandalonePaths: Set<String> = []
         for target in targets {
             let url = target.expandedURL
             guard fm.fileExists(atPath: url.path) else { continue }
             for folder in listSubdirectories(in: url) {
                 let name = folder.lastPathComponent
-                if discovered[name] != nil { continue }
+                if name.contains(".bak-") { continue }
                 if isSymlink(at: folder) { continue }
+                let stdPath = folder.standardizedFileURL.path
+                if seenStandalonePaths.contains(stdPath) { continue }
                 let skillFile = folder.appendingPathComponent("SKILL.md")
                 guard fm.fileExists(atPath: skillFile.path) else { continue }
+                // If already collected in canonical store, targetStates on canonical item shows .independent conflict
+                if canonicalNames.contains(name) { continue }
+                seenStandalonePaths.insert(stdPath)
+
                 let item = buildSkillItem(
+                    id: "standalone:\(target.id):\(name)",
                     folder: folder,
                     name: name,
                     isCanonical: false,
-                    sourceTargetName: targetDisplayName(target)
+                    sourceTargetName: targetShortAgentName(target),
+                    sourceBrand: target.brand
                 )
-                discovered[name] = item
+                items.append(item)
             }
         }
 
         // 3. Populate targetStates for every skill
-        for key in discovered.keys {
-            guard var item = discovered[key] else { continue }
+        for idx in items.indices {
+            var item = items[idx]
             var states: [String: LinkState] = [:]
             let expectedCanonicalPath = canonicalURL.appendingPathComponent(item.name).standardizedFileURL.path
             for target in targets {
@@ -282,17 +336,17 @@ final class SkillStore: ObservableObject {
                 states[target.id] = linkState(at: entryURL, expectedCanonicalPath: expectedCanonicalPath)
             }
             item.targetStates = states
-            discovered[key] = item
+            items[idx] = item
         }
 
-        let sorted = discovered.values.sorted { lhs, rhs in
+        items.sort { lhs, rhs in
             if lhs.isCanonical != rhs.isCanonical {
                 return lhs.isCanonical && !rhs.isCanonical
             }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
 
-        skills = sorted
+        skills = items
         if let sel = selectedSkillID, skills.contains(where: { $0.id == sel }) {
             // keep current selection
         } else {
@@ -300,7 +354,14 @@ final class SkillStore: ObservableObject {
         }
     }
 
-    private func buildSkillItem(folder: URL, name: String, isCanonical: Bool, sourceTargetName: String) -> SkillItem {
+    private func buildSkillItem(
+        id: String,
+        folder: URL,
+        name: String,
+        isCanonical: Bool,
+        sourceTargetName: String,
+        sourceBrand: AgentBrandKind?
+    ) -> SkillItem {
         let skillFile = folder.appendingPathComponent("SKILL.md")
         let content = (try? String(contentsOf: skillFile, encoding: .utf8)) ?? ""
         let parsed = FrontmatterParser.parse(content: content, fallbackName: name)
@@ -314,12 +375,14 @@ final class SkillStore: ObservableObject {
             .sorted()
 
         return SkillItem(
+            id: id,
             name: name,
             description: parsed.description,
             folderURL: folder,
             skillFileURL: skillFile,
             isCanonical: isCanonical,
             sourceTargetName: sourceTargetName,
+            sourceBrand: sourceBrand,
             extraFiles: extras,
             lastModified: modified,
             targetStates: [:]
@@ -370,6 +433,15 @@ final class SkillStore: ObservableObject {
             return .independent
         }
         return .missing
+    }
+
+    func skillCount(in target: SkillTarget) -> Int {
+        let url = target.expandedURL
+        guard fm.fileExists(atPath: url.path) else { return 0 }
+        return listSubdirectories(in: url).filter { folder in
+            !folder.lastPathComponent.contains(".bak-")
+                && fm.fileExists(atPath: folder.appendingPathComponent("SKILL.md").path)
+        }.count
     }
 
     // MARK: - Actions
@@ -444,7 +516,7 @@ final class SkillStore: ObservableObject {
             ensureCanonicalDirectory()
             try fm.moveItem(at: originalURL, to: dest)
             try fm.createSymbolicLink(at: originalURL, withDestinationURL: dest)
-            selectedSkillID = skill.name
+            selectedSkillID = "canonical:\(skill.name)"
             refresh()
             showStatus(s(
                 "已将「\(skill.name)」归集到统一库，并在原位置保留软链接",
@@ -514,7 +586,7 @@ final class SkillStore: ObservableObject {
             }
 
             refresh()
-            selectedSkillID = slug
+            selectedSkillID = "canonical:\(slug)"
             showStatus(s("已创建 Skill「\(slug)」", "Created skill \"\(slug)\""))
         } catch {
             showError(s("创建失败：\(error.localizedDescription)", "Creation failed: \(error.localizedDescription)"))
