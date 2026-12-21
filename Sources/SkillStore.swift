@@ -447,17 +447,25 @@ final class SkillStore: ObservableObject {
     // MARK: - Actions
 
     func readSkillContent(_ skill: SkillItem) -> String {
-        (try? String(contentsOf: skill.skillFileURL, encoding: .utf8)) ?? ""
+        readTextFile(skill.skillFileURL)
     }
 
-    func saveSkillContent(_ skill: SkillItem, content: String) {
+    func readTextFile(_ url: URL) -> String {
+        (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+    }
+
+    func saveTextFile(_ url: URL, content: String) {
         do {
-            try content.write(to: skill.skillFileURL, atomically: true, encoding: .utf8)
+            try content.write(to: url, atomically: true, encoding: .utf8)
             refresh()
-            showStatus(s("已保存 \(skill.name)/SKILL.md", "Saved \(skill.name)/SKILL.md"))
+            showStatus(s("已保存 \(url.lastPathComponent)", "Saved \(url.lastPathComponent)"))
         } catch {
             showError(s("保存失败：\(error.localizedDescription)", "Save failed: \(error.localizedDescription)"))
         }
+    }
+
+    func saveSkillContent(_ skill: SkillItem, content: String) {
+        saveTextFile(skill.skillFileURL, content: content)
     }
 
     func toggleLink(skill: SkillItem, target: SkillTarget) {

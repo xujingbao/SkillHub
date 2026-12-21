@@ -1,4 +1,13 @@
+import AppKit
 import SwiftUI
+
+enum DocViewMode: String, CaseIterable, Identifiable {
+    case preview
+    case split
+    case edit
+
+    var id: String { rawValue }
+}
 
 struct ContentView: View {
     @EnvironmentObject private var store: SkillStore
@@ -189,11 +198,17 @@ struct SkillRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Text(skill.displayTitle)
                     .font(.body.weight(.medium))
                     .lineLimit(1)
-                Spacer()
+                if !skill.extraFiles.isEmpty {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .help(store.s("包含附属目录或文件", "Contains companion folders or files"))
+                }
+                Spacer(minLength: 4)
                 if skill.isCanonical {
                     Text("\(skill.activeLinkCount)")
                         .font(.caption2.weight(.semibold))
@@ -237,40 +252,56 @@ struct SkillDetailView: View {
     @EnvironmentObject private var store: SkillStore
     let skill: SkillItem
 
+    @State private var fileTree: [SkillFileNode] = []
+    @State private var selectedFileURL: URL = URL(fileURLWithPath: "/")
+    @State private var showFileSidebar: Bool = true
+    @State private var showTargetsSection: Bool = true
+    @State private var viewMode: DocViewMode = .preview
     @State private var editorText: String = ""
     @State private var originalText: String = ""
     @State private var showDeleteConfirm: Bool = false
 
     private var isDirty: Bool { editorText != originalText }
 
+    private var selectedNode: SkillFileNode? {
+        findNode(in: fileTree, matching: selectedFileURL)
+    }
+
+    private var totalFileCount: Int {
+        countFiles(in: fileTree)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             headerSection
                 .padding(.horizontal, 20)
-                .padding(.top, 16)
+                .padding(.top, 14)
                 .padding(.bottom, 12)
 
             Divider()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 14) {
                     if !skill.isCanonical {
                         migrationBanner
                     }
 
-                    targetsSection
+                    targetsDisclosureSection
 
-                    if !skill.extraFiles.isEmpty {
-                        extraFilesSection
-                    }
-
-                    editorSection
+                    workspaceCard
                 }
-                .padding(20)
+                .padding(18)
             }
         }
-        .onAppear { loadFile() }
-        .onChange(of: skill.id) { _, _ in loadFile() }
+        .onAppear {
+            initializeSkillWorkspace()
+        }
+        .onChange(of: skill.id) { _, _ in
+            initializeSkillWorkspace()
+        }
+        .onChange(of: selectedFileURL) { _, newURL in
+            loadSelectedFile(newURL)
+        }
         .confirmationDialog(
             store.s("移至废纸篓？", "Move to Trash?"),
             isPresented: $showDeleteConfirm,
@@ -290,7 +321,7 @@ struct SkillDetailView: View {
 
     private var headerSection: some View {
         HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
                     Text(skill.name)
                         .font(.title2.weight(.semibold))
@@ -317,7 +348,7 @@ struct SkillDetailView: View {
                     }
                 }
 
-                Text(skill.skillFileURL.path)
+                Text(skill.folderURL.path)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
@@ -327,18 +358,18 @@ struct SkillDetailView: View {
 
             HStack(spacing: 8) {
                 Button {
-                    store.revealInFinder(skill.folderURL)
+                    store.revealInFinder(selectedFileURL)
                 } label: {
                     Label(store.s("访达", "Finder"), systemImage: "folder")
                 }
-                .help(store.s("在访达中显示", "Show in Finder"))
+                .help(store.s("在访达中显示当前文件或目录", "Show in Finder"))
 
                 Button {
-                    store.openInDefaultEditor(skill.skillFileURL)
+                    store.openInDefaultEditor(selectedFileURL)
                 } label: {
                     Label(store.s("外部打开", "Open Externally"), systemImage: "arrow.up.forward.app")
                 }
-                .help(store.s("用默认编辑器打开 SKILL.md", "Open SKILL.md in default editor"))
+                .help(store.s("用默认应用打开当前文件", "Open current file in default app"))
 
                 Button(role: .destructive) {
                     showDeleteConfirm = true
@@ -361,8 +392,8 @@ struct SkillDetailView: View {
                 Text(store.s("此 Skill 尚未归集到统一库", "Not yet in your unified library"))
                     .font(.callout.weight(.semibold))
                 Text(store.s(
-                    "点击右侧按钮将它移动到 \(store.canonicalShortPath)/\(skill.name)，并在原位置自动创建软链接。",
-                    "Move it into \(store.canonicalShortPath)/\(skill.name) and automatically keep a symlink at its original path."
+                    "点击右侧按钮将整个目录移动到 \(store.canonicalShortPath)/\(skill.name)，并在原位置自动创建软链接。",
+                    "Move the entire folder into \(store.canonicalShortPath)/\(skill.name) and keep a symlink at its original path."
                 ))
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -383,15 +414,31 @@ struct SkillDetailView: View {
         )
     }
 
-    private var targetsSection: some View {
+    private var targetsDisclosureSection: some View {
         let shownTargets = store.visibleTargets(for: skill)
-        return VStack(alignment: .leading, spacing: 10) {
+        return DisclosureGroup(isExpanded: $showTargetsSection) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 10)], spacing: 10) {
+                ForEach(shownTargets) { target in
+                    let state = skill.targetStates[target.id] ?? .missing
+                    TargetToggleCard(
+                        title: store.targetDisplayName(target),
+                        target: target,
+                        state: state,
+                        canToggle: skill.isCanonical,
+                        chinese: store.chinese
+                    ) {
+                        store.toggleLink(skill: skill, target: target)
+                    }
+                }
+            }
+            .padding(.top, 8)
+        } label: {
             HStack {
                 Text(store.s("多端软链接状态", "Symlink Targets"))
                     .font(.headline)
                 Text(store.s(
-                    "（已检测 \(store.detectedAgentCount)/\(store.builtInAgentTargets.count) 个 Agent）",
-                    "(\(store.detectedAgentCount)/\(store.builtInAgentTargets.count) agents detected)"
+                    "· 已链接 \(skill.activeLinkCount) 端（已检测 \(store.detectedAgentCount)/\(store.builtInAgentTargets.count) 个 Agent）",
+                    "· \(skill.activeLinkCount) linked (\(store.detectedAgentCount)/\(store.builtInAgentTargets.count) agents detected)"
                 ))
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
@@ -406,83 +453,309 @@ struct SkillDetailView: View {
                 .buttonStyle(.link)
                 .font(.caption)
             }
-
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 265), spacing: 10)], spacing: 10) {
-                ForEach(shownTargets) { target in
-                    let state = skill.targetStates[target.id] ?? .missing
-                    TargetToggleCard(
-                        title: store.targetDisplayName(target),
-                        target: target,
-                        state: state,
-                        canToggle: skill.isCanonical,
-                        chinese: store.chinese
-                    ) {
-                        store.toggleLink(skill: skill, target: target)
-                    }
-                }
-            }
         }
     }
 
-    private var extraFilesSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(store.s("附属文件 / 目录", "Companion Files"))
-                .font(.headline)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(skill.extraFiles, id: \.self) { file in
-                        Label(file, systemImage: "doc.fill")
-                            .font(.caption)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.secondary.opacity(0.12))
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                    }
-                }
-            }
-        }
-    }
+    // MARK: - Directory Tree + Preview / Edit Workspace
 
-    private var editorSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(store.s("SKILL.md 编辑", "SKILL.md Editor"))
-                    .font(.headline)
-                Spacer()
-                if isDirty {
-                    Button(store.s("还原", "Revert")) {
-                        editorText = originalText
+    private var workspaceCard: some View {
+        let kind = selectedNode?.kind ?? .markdown
+        let relPath = selectedNode?.relativePath ?? "SKILL.md"
+
+        return VStack(spacing: 0) {
+            // Top bar of workspace
+            HStack(spacing: 10) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showFileSidebar.toggle()
                     }
-                    .controlSize(.small)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "sidebar.left")
+                        Text(store.s("目录 (\(totalFileCount))", "Files (\(totalFileCount))"))
+                            .font(.caption.weight(.medium))
+                    }
                 }
-                Button(store.s("保存", "Save")) {
-                    store.saveSkillContent(skill, content: editorText)
-                    originalText = editorText
-                }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(!isDirty)
-                .keyboardShortcut("s", modifiers: .command)
+                .help(store.s("展开或收起 Skill 目录树", "Toggle skill directory tree"))
+
+                Divider()
+                    .frame(height: 16)
+
+                HStack(spacing: 5) {
+                    Image(systemName: selectedNode?.iconName ?? "doc.richtext.fill")
+                        .font(.caption)
+                        .foregroundStyle(selectedNode?.iconColor ?? .secondary)
+                    Text(relPath)
+                        .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let sizeStr = selectedNode?.formattedSize {
+                        Text("(\(sizeStr))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if relPath != "SKILL.md" {
+                    Button(store.s("回到 SKILL.md", "SKILL.md")) {
+                        selectedFileURL = skill.skillFileURL
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                }
+
+                Spacer()
+
+                // Mode switcher & Save actions
+                switch kind {
+                case .markdown:
+                    Picker("", selection: $viewMode) {
+                        Text(store.s("预览", "Preview")).tag(DocViewMode.preview)
+                        Text(store.s("分栏", "Split")).tag(DocViewMode.split)
+                        Text(store.s("编辑", "Edit")).tag(DocViewMode.edit)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 174)
+                    .controlSize(.small)
+
+                case .textCode(let lang):
+                    Text(lang.uppercased())
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.14))
+                        .foregroundStyle(.secondary)
+                        .clipShape(Capsule())
+
+                    Picker("", selection: Binding(
+                        get: { viewMode == .edit ? DocViewMode.edit : DocViewMode.preview },
+                        set: { viewMode = $0 }
+                    )) {
+                        Text(store.s("预览", "View")).tag(DocViewMode.preview)
+                        Text(store.s("编辑", "Edit")).tag(DocViewMode.edit)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 124)
+                    .controlSize(.small)
+
+                case .image, .binary:
+                    EmptyView()
+                }
+
+                if isTextEditable(kind) {
+                    if isDirty {
+                        Button(store.s("还原", "Revert")) {
+                            editorText = originalText
+                        }
+                        .controlSize(.small)
+                    }
+                    Button(store.s("保存", "Save")) {
+                        store.saveTextFile(selectedFileURL, content: editorText)
+                        originalText = editorText
+                        refreshTree()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(!isDirty)
+                    .keyboardShortcut("s", modifiers: .command)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(Color(nsColor: .controlBackgroundColor))
+
+            Divider()
+
+            // Main content area: optional left file tree + right preview/editor
+            HStack(spacing: 0) {
+                if showFileSidebar {
+                    SkillFileTreeView(
+                        nodes: fileTree,
+                        selectedURL: $selectedFileURL,
+                        chinese: store.chinese,
+                        onReveal: { store.revealInFinder($0) },
+                        onOpenExternal: { store.openInDefaultEditor($0) }
+                    )
+                    .frame(width: 228)
+                    .background(Color(nsColor: .windowBackgroundColor).opacity(0.55))
+
+                    Divider()
+                }
+
+                fileContentArea(kind: kind)
+                    .frame(maxWidth: .infinity, minHeight: 460)
+            }
+            .frame(minHeight: 460, maxHeight: 680)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.secondary.opacity(0.22), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func fileContentArea(kind: SkillFileKind) -> some View {
+        switch kind {
+        case .markdown:
+            switch viewMode {
+            case .preview:
+                MarkdownPreviewView(content: editorText, chinese: store.chinese)
+            case .edit:
+                rawTextEditor
+            case .split:
+                HStack(spacing: 0) {
+                    rawTextEditor
+                        .frame(maxWidth: .infinity)
+                    Divider()
+                    MarkdownPreviewView(content: editorText, chinese: store.chinese)
+                        .frame(maxWidth: .infinity)
+                }
             }
 
-            TextEditor(text: $editorText)
-                .font(.system(size: 13, design: .monospaced))
-                .scrollContentBackground(.hidden)
-                .padding(10)
-                .frame(minHeight: 340)
+        case .textCode(let lang):
+            if viewMode == .edit {
+                rawTextEditor
+            } else {
+                ScrollView {
+                    CodeBlockCard(language: lang, code: editorText, chinese: store.chinese)
+                        .padding(14)
+                }
                 .background(Color(nsColor: .textBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color.secondary.opacity(0.22), lineWidth: 1)
-                )
+            }
+
+        case .image:
+            ImageFilePreview(url: selectedFileURL, chinese: store.chinese)
+
+        case .binary:
+            VStack(spacing: 12) {
+                Image(systemName: "doc.zipper")
+                    .font(.system(size: 38))
+                    .foregroundStyle(.secondary)
+                Text(selectedFileURL.lastPathComponent)
+                    .font(.headline)
+                if let sizeStr = selectedNode?.formattedSize {
+                    Text(sizeStr)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                HStack(spacing: 10) {
+                    Button(store.s("在访达中显示", "Show in Finder")) {
+                        store.revealInFinder(selectedFileURL)
+                    }
+                    Button(store.s("用默认应用打开", "Open with Default App")) {
+                        store.openInDefaultEditor(selectedFileURL)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .controlSize(.small)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: .textBackgroundColor))
         }
     }
 
-    private func loadFile() {
-        let content = store.readSkillContent(skill)
-        originalText = content
-        editorText = content
+    private var rawTextEditor: some View {
+        TextEditor(text: $editorText)
+            .font(.system(size: 13, design: .monospaced))
+            .scrollContentBackground(.hidden)
+            .padding(12)
+            .background(Color(nsColor: .textBackgroundColor))
+    }
+
+    private func isTextEditable(_ kind: SkillFileKind) -> Bool {
+        switch kind {
+        case .markdown, .textCode: return true
+        case .image, .binary: return false
+        }
+    }
+
+    private func initializeSkillWorkspace() {
+        refreshTree()
+        // Auto-expand file tree whenever a skill contains extra files/folders
+        showFileSidebar = !skill.extraFiles.isEmpty || totalFileCount > 1
+        selectedFileURL = skill.skillFileURL
+        loadSelectedFile(skill.skillFileURL)
+    }
+
+    private func refreshTree() {
+        fileTree = SkillFileNode.buildTree(rootURL: skill.folderURL)
+    }
+
+    private func loadSelectedFile(_ url: URL) {
+        let node = findNode(in: fileTree, matching: url)
+        let kind = node?.kind ?? .markdown
+        if isTextEditable(kind) {
+            let content = store.readTextFile(url)
+            originalText = content
+            editorText = content
+        } else {
+            originalText = ""
+            editorText = ""
+        }
+    }
+
+    private func findNode(in nodes: [SkillFileNode], matching url: URL) -> SkillFileNode? {
+        let target = url.standardizedFileURL.path
+        for node in nodes {
+            if node.url.standardizedFileURL.path == target {
+                return node
+            }
+            if let children = node.children, let found = findNode(in: children, matching: url) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func countFiles(in nodes: [SkillFileNode]) -> Int {
+        var total = 0
+        for node in nodes {
+            if node.isDirectory {
+                total += countFiles(in: node.children ?? [])
+            } else {
+                total += 1
+            }
+        }
+        return total
+    }
+}
+
+private struct ImageFilePreview: View {
+    let url: URL
+    let chinese: Bool
+
+    var body: some View {
+        let nsImage = NSImage(contentsOf: url)
+        VStack(spacing: 12) {
+            if let nsImage {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 520, maxHeight: 380)
+                    .padding(16)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(Color.secondary.opacity(0.08))
+                    )
+                let rep = nsImage.representations.first
+                if let w = rep?.pixelsWide, let h = rep?.pixelsHigh, w > 0, h > 0 {
+                    Text("\(w) × \(h) px")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text(chinese ? "无法预览该图片" : "Unable to preview image")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .textBackgroundColor))
     }
 }
 
