@@ -10,11 +10,16 @@ final class SkillStore: ObservableObject {
     @Published var targets: [SkillTarget] = []
     @Published var skills: [SkillItem] = []
     @Published var selectedSkillID: String?
+    @Published var multiSelectedSkillIDs: Set<String> = []
     @Published var searchText: String = ""
+    @Published var activeFilter: SkillFilter = .all
     @Published var statusMessage: String?
     @Published var errorMessage: String?
     @Published var isShowingNewSkillSheet: Bool = false
     @Published var isShowingAddTargetSheet: Bool = false
+    @Published var isShowingImportSheet: Bool = false
+    @Published var isShowingConflictSheet: Bool = false
+    @Published var isImporting: Bool = false
     @Published var settingsTab: SettingsTab = .general
 
     @Published var showAllAgents: Bool {
@@ -52,6 +57,7 @@ final class SkillStore: ObservableObject {
     private static let autoUpdateKey = "skillhub.autoCheckUpdates"
     private static let showAllAgentsKey = "skillhub.showAllAgents"
     private let fm = FileManager.default
+    private var watcher: DirectoryWatcher?
 
     init() {
         self.languageChoice = LanguageChoice(rawValue: UserDefaults.standard.string(forKey: Self.languageKey) ?? "") ?? .system
@@ -64,6 +70,10 @@ final class SkillStore: ObservableObject {
         }
         if let customPath = UserDefaults.standard.string(forKey: Self.canonicalPathKey), !customPath.isEmpty {
             self.canonicalURL = URL(fileURLWithPath: (customPath as NSString).expandingTildeInPath, isDirectory: true)
+        }
+
+        self.watcher = DirectoryWatcher { [weak self] in
+            self?.refreshFromWatcher()
         }
 
         loadTargets()
@@ -161,11 +171,26 @@ final class SkillStore: ObservableObject {
 
     var filteredSkills: [SkillItem] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return skills }
-        return skills.filter {
-            $0.name.lowercased().contains(q)
-                || $0.description.lowercased().contains(q)
-                || $0.sourceTargetName.lowercased().contains(q)
+        return skills.filter { skill in
+            let matchesFilter: Bool
+            switch activeFilter {
+            case .all:
+                matchesFilter = true
+            case .linked:
+                matchesFilter = skill.isCanonical && skill.activeLinkCount > 0
+            case .unlinked:
+                matchesFilter = skill.isCanonical && skill.activeLinkCount == 0
+            case .uncollected:
+                matchesFilter = !skill.isCanonical
+            case .conflicts:
+                matchesFilter = skill.hasConflict
+            }
+            guard matchesFilter else { return false }
+            guard !q.isEmpty else { return true }
+            return skill.name.lowercased().contains(q)
+                || skill.description.lowercased().contains(q)
+                || skill.sourceTargetName.lowercased().contains(q)
+                || skill.rawContent.lowercased().contains(q)
         }
     }
 
@@ -177,9 +202,58 @@ final class SkillStore: ObservableObject {
         filteredSkills.filter { !$0.isCanonical }
     }
 
+    var allConflicts: [SkillConflict] {
+        var result: [SkillConflict] = []
+        for skill in skills where skill.isCanonical {
+            for target in targets {
+                let state = skill.targetStates[target.id] ?? .missing
+                let entryURL = target.expandedURL.appendingPathComponent(skill.name)
+                switch state {
+                case .independent:
+                    result.append(SkillConflict(
+                        skillName: skill.name,
+                        canonicalFolderURL: skill.folderURL,
+                        target: target,
+                        targetEntryURL: entryURL,
+                        kind: .independentCopy
+                    ))
+                case .broken(let dest):
+                    result.append(SkillConflict(
+                        skillName: skill.name,
+                        canonicalFolderURL: skill.folderURL,
+                        target: target,
+                        targetEntryURL: entryURL,
+                        kind: .brokenLink(dest)
+                    ))
+                case .linkedOther(let dest):
+                    result.append(SkillConflict(
+                        skillName: skill.name,
+                        canonicalFolderURL: skill.folderURL,
+                        target: target,
+                        targetEntryURL: entryURL,
+                        kind: .externalLink(dest)
+                    ))
+                case .linked, .missing:
+                    break
+                }
+            }
+        }
+        return result
+    }
+
+    var multiSelectedSkills: [SkillItem] {
+        skills.filter { multiSelectedSkillIDs.contains($0.id) }
+    }
+
     var selectedSkill: SkillItem? {
-        guard let id = selectedSkillID else { return skills.first }
-        return skills.first { $0.id == id }
+        if let id = selectedSkillID, let match = skills.first(where: { $0.id == id }) {
+            return match
+        }
+        if multiSelectedSkillIDs.count == 1, let onlyID = multiSelectedSkillIDs.first,
+           let match = skills.first(where: { $0.id == onlyID }) {
+            return match
+        }
+        return skills.first
     }
 
     // MARK: - Targets & Detection
@@ -347,11 +421,24 @@ final class SkillStore: ObservableObject {
         }
 
         skills = items
-        if let sel = selectedSkillID, skills.contains(where: { $0.id == sel }) {
+        let validIDs = Set(items.map(\.id))
+        multiSelectedSkillIDs = multiSelectedSkillIDs.intersection(validIDs)
+        if let sel = selectedSkillID, validIDs.contains(sel) {
             // keep current selection
         } else {
             selectedSkillID = skills.first?.id
         }
+        updateWatcher()
+    }
+
+    private func updateWatcher() {
+        var urlsToWatch = [canonicalURL]
+        urlsToWatch.append(contentsOf: targets.map(\.expandedURL))
+        watcher?.watch(urls: urlsToWatch)
+    }
+
+    func refreshFromWatcher() {
+        refresh()
     }
 
     private func buildSkillItem(
@@ -385,7 +472,8 @@ final class SkillStore: ObservableObject {
             sourceBrand: sourceBrand,
             extraFiles: extras,
             lastModified: modified,
-            targetStates: [:]
+            targetStates: [:],
+            rawContent: content
         )
     }
 
@@ -422,12 +510,15 @@ final class SkillStore: ObservableObject {
                 } else {
                     resolvedDest = entryURL.deletingLastPathComponent().appendingPathComponent(dest).standardizedFileURL.path
                 }
+                if !fm.fileExists(atPath: resolvedDest) {
+                    return .broken(dest)
+                }
                 if resolvedDest == expectedCanonicalPath {
                     return .linked
                 }
                 return .linkedOther(dest)
             }
-            return .linkedOther("unknown")
+            return .broken("unknown")
         }
         if exists {
             return .independent
@@ -456,6 +547,7 @@ final class SkillStore: ObservableObject {
 
     func saveTextFile(_ url: URL, content: String) {
         do {
+            watcher?.suppressEvents()
             try content.write(to: url, atomically: true, encoding: .utf8)
             refresh()
             showStatus(s("已保存 \(url.lastPathComponent)", "Saved \(url.lastPathComponent)"))
@@ -483,6 +575,7 @@ final class SkillStore: ObservableObject {
         let state = skill.targetStates[target.id] ?? .missing
 
         do {
+            watcher?.suppressEvents()
             switch state {
             case .linked:
                 try fm.removeItem(at: entryURL)
@@ -493,14 +586,15 @@ final class SkillStore: ObservableObject {
                 }
                 try fm.createSymbolicLink(at: entryURL, withDestinationURL: sourceURL)
                 showStatus(s("已将 \(skill.name) 链接到 \(tName)", "Linked \(skill.name) to \(tName)"))
-            case .linkedOther:
+            case .linkedOther, .broken:
                 try fm.removeItem(at: entryURL)
                 try fm.createSymbolicLink(at: entryURL, withDestinationURL: sourceURL)
                 showStatus(s("已将 \(tName) 中的 \(skill.name) 重定向到统一库", "Pointed \(skill.name) in \(tName) to library"))
             case .independent:
+                isShowingConflictSheet = true
                 showError(s(
-                    "\(tName) 中已存在同名独立目录，请先备份或删除后再链接。",
-                    "An independent folder with this name already exists in \(tName)."
+                    "\(tName) 中已存在同名独立目录，可在冲突解决弹窗中处理。",
+                    "An independent folder with this name already exists in \(tName). Resolve it in Conflicts."
                 ))
             }
             refresh()
@@ -513,14 +607,16 @@ final class SkillStore: ObservableObject {
         guard !skill.isCanonical else { return }
         let dest = canonicalURL.appendingPathComponent(skill.name)
         if fm.fileExists(atPath: dest.path) {
+            isShowingConflictSheet = true
             showError(s(
-                "统一库中已存在同名 skill「\(skill.name)」，请先处理冲突。",
-                "\"\(skill.name)\" already exists in the library."
+                "统一库中已存在同名 skill「\(skill.name)」，请在冲突处理中解决。",
+                "\"\(skill.name)\" already exists in the library. Resolve in Conflicts."
             ))
             return
         }
         let originalURL = skill.folderURL
         do {
+            watcher?.suppressEvents()
             ensureCanonicalDirectory()
             try fm.moveItem(at: originalURL, to: dest)
             try fm.createSymbolicLink(at: originalURL, withDestinationURL: dest)
@@ -535,12 +631,196 @@ final class SkillStore: ObservableObject {
         }
     }
 
-    func createSkill(rawName: String, description: String, initialTargetIDs: Set<String>) {
-        let slug = rawName
+    func collectAllPendingSkills() {
+        let pending = skills.filter { !$0.isCanonical }
+        guard !pending.isEmpty else { return }
+        watcher?.suppressEvents()
+        ensureCanonicalDirectory()
+
+        var collectedCount = 0
+        var skippedCount = 0
+
+        for skill in pending {
+            let dest = canonicalURL.appendingPathComponent(skill.name)
+            if fm.fileExists(atPath: dest.path) {
+                skippedCount += 1
+                continue
+            }
+            do {
+                try fm.moveItem(at: skill.folderURL, to: dest)
+                try fm.createSymbolicLink(at: skill.folderURL, withDestinationURL: dest)
+                collectedCount += 1
+            } catch {
+                skippedCount += 1
+            }
+        }
+        refresh()
+        if skippedCount > 0 {
+            showStatus(s(
+                "已归集 \(collectedCount) 个 Skill，跳过 \(skippedCount) 个同名冲突",
+                "Collected \(collectedCount) skills, skipped \(skippedCount) conflicts"
+            ))
+        } else {
+            showStatus(s("已全部归集 \(collectedCount) 个 Skill 到统一库", "Collected all \(collectedCount) skills into library"))
+        }
+    }
+
+    func repairAllBrokenLinks() {
+        watcher?.suppressEvents()
+        var repaired = 0
+        for conflict in allConflicts {
+            if case .brokenLink = conflict.kind {
+                do {
+                    try fm.removeItem(at: conflict.targetEntryURL)
+                    try fm.createSymbolicLink(at: conflict.targetEntryURL, withDestinationURL: conflict.canonicalFolderURL)
+                    repaired += 1
+                } catch {
+                    // continue
+                }
+            }
+        }
+        refresh()
+        showStatus(s("已修复 \(repaired) 个失效软链接", "Repaired \(repaired) broken symlinks"))
+    }
+
+    func batchToggleLink(skillIDs: Set<String>, target: SkillTarget, enable: Bool) {
+        let selected = skills.filter { skillIDs.contains($0.id) && $0.isCanonical }
+        guard !selected.isEmpty else { return }
+        watcher?.suppressEvents()
+        let targetDir = target.expandedURL
+        var updated = 0
+
+        for skill in selected {
+            let entryURL = targetDir.appendingPathComponent(skill.name)
+            let sourceURL = canonicalURL.appendingPathComponent(skill.name)
+            let state = skill.targetStates[target.id] ?? .missing
+            do {
+                if enable {
+                    switch state {
+                    case .missing:
+                        if !fm.fileExists(atPath: targetDir.path) {
+                            try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+                        }
+                        try fm.createSymbolicLink(at: entryURL, withDestinationURL: sourceURL)
+                        updated += 1
+                    case .broken, .linkedOther:
+                        try fm.removeItem(at: entryURL)
+                        try fm.createSymbolicLink(at: entryURL, withDestinationURL: sourceURL)
+                        updated += 1
+                    case .linked, .independent:
+                        break
+                    }
+                } else {
+                    if case .linked = state {
+                        try fm.removeItem(at: entryURL)
+                        updated += 1
+                    }
+                }
+            } catch {
+                // continue others
+            }
+        }
+
+        refresh()
+        let tName = targetShortAgentName(target)
+        showStatus(enable
+            ? s("已批量链接 \(updated) 个 Skill 到 \(tName)", "Linked \(updated) skills to \(tName)")
+            : s("已从 \(tName) 批量停用 \(updated) 个 Skill", "Unlinked \(updated) skills from \(tName)"))
+    }
+
+    func batchDeleteSkills(skillIDs: Set<String>) {
+        let selected = skills.filter { skillIDs.contains($0.id) }
+        guard !selected.isEmpty else { return }
+        watcher?.suppressEvents()
+        var removed = 0
+        for skill in selected {
+            do {
+                if skill.isCanonical {
+                    for target in targets {
+                        let entryURL = target.expandedURL.appendingPathComponent(skill.name)
+                        if case .linked = (skill.targetStates[target.id] ?? .missing) {
+                            try? fm.removeItem(at: entryURL)
+                        }
+                    }
+                }
+                try fm.trashItem(at: skill.folderURL, resultingItemURL: nil)
+                removed += 1
+            } catch {
+                // continue
+            }
+        }
+        multiSelectedSkillIDs.removeAll()
+        refresh()
+        showStatus(s("已将 \(removed) 个 Skill 移至废纸篓", "Moved \(removed) skills to Trash"))
+    }
+
+    func resolveConflictUseCanonical(_ conflict: SkillConflict) {
+        do {
+            watcher?.suppressEvents()
+            if isSymlink(at: conflict.targetEntryURL) {
+                try fm.removeItem(at: conflict.targetEntryURL)
+            } else if fm.fileExists(atPath: conflict.targetEntryURL.path) {
+                try fm.trashItem(at: conflict.targetEntryURL, resultingItemURL: nil)
+            }
+            try fm.createSymbolicLink(at: conflict.targetEntryURL, withDestinationURL: conflict.canonicalFolderURL)
+            refresh()
+            showStatus(s("已保留统一库版本并重建软链接", "Kept library version and relinked"))
+        } catch {
+            showError(s("冲突处理失败：\(error.localizedDescription)", "Conflict resolution failed: \(error.localizedDescription)"))
+        }
+    }
+
+    func resolveConflictOverwriteCanonical(_ conflict: SkillConflict) {
+        do {
+            watcher?.suppressEvents()
+            if fm.fileExists(atPath: conflict.canonicalFolderURL.path) {
+                try fm.trashItem(at: conflict.canonicalFolderURL, resultingItemURL: nil)
+            }
+            try fm.moveItem(at: conflict.targetEntryURL, to: conflict.canonicalFolderURL)
+            try fm.createSymbolicLink(at: conflict.targetEntryURL, withDestinationURL: conflict.canonicalFolderURL)
+            refresh()
+            showStatus(s("已使用 \(targetShortAgentName(conflict.target)) 版本覆盖统一库", "Replaced library with \(targetShortAgentName(conflict.target)) copy"))
+        } catch {
+            showError(s("冲突处理失败：\(error.localizedDescription)", "Conflict resolution failed: \(error.localizedDescription)"))
+        }
+    }
+
+    func resolveConflictRenameIndependent(_ conflict: SkillConflict, newName: String) {
+        let slug = sanitizeSlug(newName)
+        guard !slug.isEmpty else {
+            showError(s("请输入有效的名称。", "Enter a valid name."))
+            return
+        }
+        let renamedURL = conflict.target.expandedURL.appendingPathComponent(slug, isDirectory: true)
+        guard !fm.fileExists(atPath: renamedURL.path) else {
+            showError(s("目标目录中已存在「\(slug)」。", "\"\(slug)\" already exists in target folder."))
+            return
+        }
+        do {
+            watcher?.suppressEvents()
+            try fm.moveItem(at: conflict.targetEntryURL, to: renamedURL)
+            refresh()
+            showStatus(s("已重命名为「\(slug)」", "Renamed to \"\(slug)\""))
+        } catch {
+            showError(s("重命名失败：\(error.localizedDescription)", "Rename failed: \(error.localizedDescription)"))
+        }
+    }
+
+    func sanitizeSlug(_ raw: String) -> String {
+        raw
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .replacingOccurrences(of: " ", with: "-")
             .filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+    }
+
+    func createSkill(
+        rawName: String,
+        description: String,
+        initialTargetIDs: Set<String>,
+        template: SkillTemplate = .basic
+    ) {
+        let slug = sanitizeSlug(rawName)
 
         guard !slug.isEmpty else {
             showError(s(
@@ -558,7 +838,7 @@ final class SkillStore: ObservableObject {
 
         let desc = description.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalDesc = desc.isEmpty ? "Describe when and how the agent should use this skill." : desc
-        let template = """
+        let content = """
         ---
         name: \(slug)
         description: >-
@@ -577,10 +857,37 @@ final class SkillStore: ObservableObject {
         """
 
         do {
+            watcher?.suppressEvents()
             ensureCanonicalDirectory()
             try fm.createDirectory(at: folder, withIntermediateDirectories: true)
             let skillFile = folder.appendingPathComponent("SKILL.md")
-            try template.write(to: skillFile, atomically: true, encoding: .utf8)
+            try content.write(to: skillFile, atomically: true, encoding: .utf8)
+
+            if template == .withScripts || template == .full {
+                let scriptsDir = folder.appendingPathComponent("scripts", isDirectory: true)
+                try fm.createDirectory(at: scriptsDir, withIntermediateDirectories: true)
+                let helper = """
+                #!/usr/bin/env bash
+                set -euo pipefail
+
+                echo "Running \(slug) helper..."
+                """
+                let scriptURL = scriptsDir.appendingPathComponent("run.sh")
+                try helper.write(to: scriptURL, atomically: true, encoding: .utf8)
+                try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+            }
+
+            if template == .full {
+                let refsDir = folder.appendingPathComponent("references", isDirectory: true)
+                try fm.createDirectory(at: refsDir, withIntermediateDirectories: true)
+                try "# References\n\nAdd reference notes or specs here.\n".write(
+                    to: refsDir.appendingPathComponent("README.md"),
+                    atomically: true,
+                    encoding: .utf8
+                )
+                let templatesDir = folder.appendingPathComponent("templates", isDirectory: true)
+                try fm.createDirectory(at: templatesDir, withIntermediateDirectories: true)
+            }
 
             for target in targets where initialTargetIDs.contains(target.id) {
                 let targetDir = target.expandedURL
@@ -603,6 +910,7 @@ final class SkillStore: ObservableObject {
 
     func deleteSkill(_ skill: SkillItem) {
         do {
+            watcher?.suppressEvents()
             if skill.isCanonical {
                 for target in targets {
                     let entryURL = target.expandedURL.appendingPathComponent(skill.name)
@@ -620,6 +928,319 @@ final class SkillStore: ObservableObject {
         } catch {
             showError(s("删除失败：\(error.localizedDescription)", "Delete failed: \(error.localizedDescription)"))
         }
+    }
+
+    // MARK: - File Tree Operations
+
+    func createFileInSkill(parentDir: URL, name: String, isDirectory: Bool) -> URL? {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty, !cleanName.contains("/"), cleanName != ".", cleanName != ".." else {
+            showError(s("请输入有效的文件或目录名。", "Enter a valid file or folder name."))
+            return nil
+        }
+        let targetURL = parentDir.appendingPathComponent(cleanName, isDirectory: isDirectory)
+        guard !fm.fileExists(atPath: targetURL.path) else {
+            showError(s("「\(cleanName)」已存在。", "\"\(cleanName)\" already exists."))
+            return nil
+        }
+        do {
+            watcher?.suppressEvents()
+            if isDirectory {
+                try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)
+            } else {
+                try "".write(to: targetURL, atomically: true, encoding: .utf8)
+            }
+            refresh()
+            showStatus(s("已创建 \(cleanName)", "Created \(cleanName)"))
+            return targetURL
+        } catch {
+            showError(s("创建失败：\(error.localizedDescription)", "Create failed: \(error.localizedDescription)"))
+            return nil
+        }
+    }
+
+    func renameFileInSkill(url: URL, newName: String) -> URL? {
+        let cleanName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty, !cleanName.contains("/") else {
+            showError(s("请输入有效的名称。", "Enter a valid name."))
+            return nil
+        }
+        guard url.lastPathComponent != "SKILL.md" else {
+            showError(s("不能重命名 SKILL.md。", "Cannot rename SKILL.md."))
+            return nil
+        }
+        let destURL = url.deletingLastPathComponent().appendingPathComponent(cleanName)
+        guard !fm.fileExists(atPath: destURL.path) else {
+            showError(s("「\(cleanName)」已存在。", "\"\(cleanName)\" already exists."))
+            return nil
+        }
+        do {
+            watcher?.suppressEvents()
+            try fm.moveItem(at: url, to: destURL)
+            refresh()
+            showStatus(s("已重命名为 \(cleanName)", "Renamed to \(cleanName)"))
+            return destURL
+        } catch {
+            showError(s("重命名失败：\(error.localizedDescription)", "Rename failed: \(error.localizedDescription)"))
+            return nil
+        }
+    }
+
+    func deleteFileInSkill(url: URL) {
+        guard url.lastPathComponent != "SKILL.md" else {
+            showError(s("不能删除 SKILL.md。", "Cannot delete SKILL.md."))
+            return
+        }
+        do {
+            watcher?.suppressEvents()
+            try fm.trashItem(at: url, resultingItemURL: nil)
+            refresh()
+            showStatus(s("已将 \(url.lastPathComponent) 移至废纸篓", "Moved \(url.lastPathComponent) to Trash"))
+        } catch {
+            showError(s("删除失败：\(error.localizedDescription)", "Delete failed: \(error.localizedDescription)"))
+        }
+    }
+
+    // MARK: - Import & Export
+
+    func importFromLocalFolder(_ url: URL, initialTargetIDs: Set<String>) {
+        watcher?.suppressEvents()
+        ensureCanonicalDirectory()
+
+        let skillDirs = findSkillDirectories(in: url)
+        guard !skillDirs.isEmpty else {
+            showError(s("所选目录中未找到包含 SKILL.md 的 Skill。", "No skill folder containing SKILL.md found."))
+            return
+        }
+
+        var imported: [String] = []
+        var skipped: [String] = []
+
+        for srcDir in skillDirs {
+            let slug = sanitizeSlug(srcDir.lastPathComponent)
+            guard !slug.isEmpty else { continue }
+            let destDir = canonicalURL.appendingPathComponent(slug, isDirectory: true)
+            if fm.fileExists(atPath: destDir.path) {
+                skipped.append(slug)
+                continue
+            }
+            do {
+                try fm.copyItem(at: srcDir, to: destDir)
+                linkSkill(slug: slug, canonicalFolder: destDir, targetIDs: initialTargetIDs)
+                imported.append(slug)
+            } catch {
+                skipped.append(slug)
+            }
+        }
+
+        refresh()
+        if let first = imported.first {
+            selectedSkillID = "canonical:\(first)"
+        }
+        if imported.isEmpty {
+            showError(s("未能导入（已存在同名 Skill：\(skipped.joined(separator: ", "))）", "Nothing imported (already exists: \(skipped.joined(separator: ", ")))"))
+        } else if skipped.isEmpty {
+            showStatus(s("已成功导入 \(imported.count) 个 Skill", "Imported \(imported.count) skill(s)"))
+        } else {
+            showStatus(s("已导入 \(imported.count) 个，跳过同名 \(skipped.count) 个", "Imported \(imported.count), skipped \(skipped.count) existing"))
+        }
+    }
+
+    func importFromZip(_ zipURL: URL, initialTargetIDs: Set<String>) {
+        isImporting = true
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("skillhub-zip-\(UUID().uuidString)", isDirectory: true)
+        Task {
+            defer {
+                try? FileManager.default.removeItem(at: tempDir)
+                self.isImporting = false
+            }
+            do {
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                let output = try await Self.runCommand("/usr/bin/ditto", arguments: ["-x", "-k", zipURL.path, tempDir.path])
+                if output.status != 0 {
+                    showError(s("解压失败：\(output.stderr)", "Unzip failed: \(output.stderr)"))
+                    return
+                }
+                importFromLocalFolder(tempDir, initialTargetIDs: initialTargetIDs)
+            } catch {
+                showError(s("导入 ZIP 失败：\(error.localizedDescription)", "ZIP import failed: \(error.localizedDescription)"))
+            }
+        }
+    }
+
+    func importFromGitHub(urlString: String, initialTargetIDs: Set<String>) {
+        guard let spec = Self.parseGitHubURL(urlString) else {
+            showError(s(
+                "无效的 GitHub 地址，支持 https://github.com/owner/repo 或 owner/repo。",
+                "Invalid GitHub URL. Use https://github.com/owner/repo or owner/repo."
+            ))
+            return
+        }
+
+        isImporting = true
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("skillhub-gh-\(UUID().uuidString)", isDirectory: true)
+        Task {
+            defer {
+                try? FileManager.default.removeItem(at: tempDir)
+                self.isImporting = false
+            }
+            do {
+                var args = ["clone", "--depth", "1"]
+                if let branch = spec.branch {
+                    args.append(contentsOf: ["--branch", branch])
+                }
+                args.append(contentsOf: [spec.cloneURL, tempDir.path])
+
+                let res = try await Self.runCommand("/usr/bin/git", arguments: args)
+                if res.status != 0 {
+                    showError(s("GitHub 克隆失败：\(res.stderr)", "GitHub clone failed: \(res.stderr)"))
+                    return
+                }
+
+                let scanRoot: URL
+                if let subpath = spec.subpath, !subpath.isEmpty {
+                    scanRoot = tempDir.appendingPathComponent(subpath, isDirectory: true)
+                } else {
+                    scanRoot = tempDir
+                }
+                guard FileManager.default.fileExists(atPath: scanRoot.path) else {
+                    showError(s("仓库中未找到子路径：\(spec.subpath ?? "")", "Subpath not found in repo: \(spec.subpath ?? "")"))
+                    return
+                }
+                importFromLocalFolder(scanRoot, initialTargetIDs: initialTargetIDs)
+            } catch {
+                showError(s("GitHub 导入失败：\(error.localizedDescription)", "GitHub import failed: \(error.localizedDescription)"))
+            }
+        }
+    }
+
+    func exportSkillToZip(_ skill: SkillItem) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.zip]
+        panel.nameFieldStringValue = "\(skill.name).zip"
+        panel.prompt = s("导出 Skill", "Export Skill")
+        guard panel.runModal() == .OK, let destURL = panel.url else { return }
+
+        Task {
+            do {
+                let res = try await Self.runCommand(
+                    "/usr/bin/ditto",
+                    arguments: ["-c", "-k", "--norsrc", "--keepParent", skill.folderURL.path, destURL.path]
+                )
+                if res.status == 0 {
+                    showStatus(s("已导出到 \(destURL.lastPathComponent)", "Exported to \(destURL.lastPathComponent)"))
+                } else {
+                    showError(s("导出失败：\(res.stderr)", "Export failed: \(res.stderr)"))
+                }
+            } catch {
+                showError(s("导出失败：\(error.localizedDescription)", "Export failed: \(error.localizedDescription)"))
+            }
+        }
+    }
+
+    func copyInstallCommand(for skill: SkillItem) {
+        let cmd = "mkdir -p ~/.agents_skills && cp -R \"\(skill.folderURL.path)\" ~/.agents_skills/\(skill.name)"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        showStatus(s("已复制安装命令到剪贴板", "Copied install command to clipboard"))
+    }
+
+    private func linkSkill(slug: String, canonicalFolder: URL, targetIDs: Set<String>) {
+        for target in targets where targetIDs.contains(target.id) {
+            let targetDir = target.expandedURL
+            if !fm.fileExists(atPath: targetDir.path) {
+                try? fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+            }
+            let entryURL = targetDir.appendingPathComponent(slug)
+            if !fm.fileExists(atPath: entryURL.path) && !isSymlink(at: entryURL) {
+                try? fm.createSymbolicLink(at: entryURL, withDestinationURL: canonicalFolder)
+            }
+        }
+    }
+
+    private func findSkillDirectories(in root: URL) -> [URL] {
+        let directSkill = root.appendingPathComponent("SKILL.md")
+        if fm.fileExists(atPath: directSkill.path) {
+            return [root]
+        }
+        var found: [URL] = []
+        if let enumerator = fm.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            while let item = enumerator.nextObject() as? URL {
+                if item.lastPathComponent == "SKILL.md" {
+                    found.append(item.deletingLastPathComponent())
+                    enumerator.skipDescendants()
+                }
+            }
+        }
+        return found
+    }
+
+    struct GitHubSpec: Equatable {
+        var cloneURL: String
+        var branch: String?
+        var subpath: String?
+    }
+
+    nonisolated static func parseGitHubURL(_ raw: String) -> GitHubSpec? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // Shorthand: owner/repo
+        if !trimmed.contains("://") && !trimmed.contains("github.com") {
+            let parts = trimmed.split(separator: "/").map(String.init)
+            guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return nil }
+            let repo = parts[1].hasSuffix(".git") ? String(parts[1].dropLast(4)) : parts[1]
+            return GitHubSpec(cloneURL: "https://github.com/\(parts[0])/\(repo).git", branch: nil, subpath: nil)
+        }
+
+        guard let url = URL(string: trimmed),
+              let host = url.host?.lowercased(),
+              host == "github.com" || host == "www.github.com" else {
+            return nil
+        }
+
+        let comps = url.pathComponents.filter { $0 != "/" }
+        guard comps.count >= 2 else { return nil }
+        let owner = comps[0]
+        let repoRaw = comps[1]
+        let repo = repoRaw.hasSuffix(".git") ? String(repoRaw.dropLast(4)) : repoRaw
+        let cloneURL = "https://github.com/\(owner)/\(repo).git"
+
+        if comps.count >= 4 && comps[2] == "tree" {
+            let branch = comps[3]
+            let subpath = comps.count > 4 ? comps.dropFirst(4).joined(separator: "/") : nil
+            return GitHubSpec(cloneURL: cloneURL, branch: branch, subpath: subpath)
+        }
+        return GitHubSpec(cloneURL: cloneURL, branch: nil, subpath: nil)
+    }
+
+    private nonisolated static func runCommand(
+        _ launchPath: String,
+        arguments: [String]
+    ) async throws -> (status: Int32, stdout: String, stderr: String) {
+        try await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: launchPath)
+            process.arguments = arguments
+
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            process.standardOutput = outPipe
+            process.standardError = errPipe
+
+            try process.run()
+            process.waitUntilExit()
+
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let stdout = String(data: outData, encoding: .utf8) ?? ""
+            let stderr = String(data: errData, encoding: .utf8) ?? ""
+            return (process.terminationStatus, stdout, stderr)
+        }.value
     }
 
     func revealInFinder(_ url: URL) {

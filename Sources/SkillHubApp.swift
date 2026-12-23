@@ -42,6 +42,11 @@ struct SkillHubApp: App {
                 }
                 .keyboardShortcut("n", modifiers: .command)
 
+                Button(store.s("导入 Skill…", "Import Skill…")) {
+                    store.isShowingImportSheet = true
+                }
+                .keyboardShortcut("i", modifiers: [.command, .shift])
+
                 Button(store.s("添加项目目录…", "Add Project Folder…")) {
                     store.isShowingAddTargetSheet = true
                 }
