@@ -68,6 +68,26 @@ struct ContentView: View {
                     "Detected \(store.detectedAgentCount)/\(store.builtInAgentTargets.count) local AI agents"
                 ))
 
+                if !store.allConflicts.isEmpty {
+                    Button {
+                        store.isShowingConflictSheet = true
+                    } label: {
+                        Label(
+                            store.s("冲突 \(store.allConflicts.count)", "\(store.allConflicts.count) Conflicts"),
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .foregroundStyle(.orange)
+                    }
+                    .help(store.s("处理同名副本与失效软链接", "Resolve duplicate copies and broken symlinks"))
+                }
+
+                Button {
+                    store.isShowingImportSheet = true
+                } label: {
+                    Label(store.s("导入", "Import"), systemImage: "square.and.arrow.down")
+                }
+                .help(store.s("从 GitHub / ZIP / 本地目录导入 Skill (⇧⌘I)", "Import from GitHub / ZIP / Folder (⇧⌘I)"))
+
                 Button {
                     store.isShowingAddTargetSheet = true
                 } label: {
@@ -107,88 +127,207 @@ struct ContentView: View {
             AddTargetSheet()
                 .environmentObject(store)
         }
+        .sheet(isPresented: $store.isShowingImportSheet) {
+            ImportSkillSheet()
+                .environmentObject(store)
+        }
+        .sheet(isPresented: $store.isShowingConflictSheet) {
+            ConflictResolutionSheet()
+                .environmentObject(store)
+        }
     }
 }
 
 struct SidebarView: View {
     @EnvironmentObject private var store: SkillStore
+    @State private var showBatchDeleteConfirm: Bool = false
 
     var body: some View {
-        List(selection: $store.selectedSkillID) {
-            Section(store.s(
-                "统一库（\(store.canonicalShortPath)） · \(store.canonicalSkills.count)",
-                "Library (\(store.canonicalShortPath)) · \(store.canonicalSkills.count)"
-            )) {
-                ForEach(store.canonicalSkills) { skill in
-                    SkillRow(skill: skill)
-                        .tag(skill.id)
-                }
-            }
+        VStack(spacing: 0) {
+            filterBar
+            Divider()
 
-            if !store.pendingMigrationSkills.isEmpty {
+            List(selection: $store.multiSelectedSkillIDs) {
                 Section(store.s(
-                    "待归集（独立目录） · \(store.pendingMigrationSkills.count)",
-                    "Uncollected · \(store.pendingMigrationSkills.count)"
+                    "统一库（\(store.canonicalShortPath)） · \(store.canonicalSkills.count)",
+                    "Library (\(store.canonicalShortPath)) · \(store.canonicalSkills.count)"
                 )) {
-                    ForEach(store.pendingMigrationSkills) { skill in
+                    ForEach(store.canonicalSkills) { skill in
                         SkillRow(skill: skill)
                             .tag(skill.id)
                     }
                 }
-            }
 
-            Section {
-                ForEach(store.sidebarTargets) { target in
-                    HStack(spacing: 8) {
-                        TargetIconView(target: target, size: 17, dimmed: !target.isDetected)
-                        VStack(alignment: .leading, spacing: 1) {
-                            HStack(spacing: 5) {
-                                Text(store.targetDisplayName(target))
-                                    .font(.callout)
-                                    .lineLimit(1)
-                                if target.isBuiltIn && !target.isDetected {
-                                    Text(store.s("未安装", "Not Found"))
-                                        .font(.system(size: 9, weight: .medium))
-                                        .foregroundStyle(.tertiary)
-                                }
-                            }
-                            Text(target.shortPath)
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                if !store.pendingMigrationSkills.isEmpty {
+                    Section {
+                        ForEach(store.pendingMigrationSkills) { skill in
+                            SkillRow(skill: skill)
+                                .tag(skill.id)
                         }
-                        Spacer()
-                        if !target.isBuiltIn {
-                            Button {
-                                store.removeCustomTarget(target)
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.tertiary)
+                    } header: {
+                        HStack {
+                            Text(store.s(
+                                "待归集（独立目录） · \(store.pendingMigrationSkills.count)",
+                                "Uncollected · \(store.pendingMigrationSkills.count)"
+                            ))
+                            Spacer()
+                            Button(store.s("全部归集", "Collect All")) {
+                                store.collectAllPendingSkills()
                             }
                             .buttonStyle(.plain)
-                            .help(store.s("移除该目录（不删除文件）", "Remove folder (keeps files on disk)"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.orange)
                         }
                     }
-                    .padding(.vertical, 2)
                 }
-            } header: {
-                HStack {
-                    Text(store.s(
-                        "已检测 Agent（\(store.detectedAgentCount)/\(store.builtInAgentTargets.count)）",
-                        "Agents (\(store.detectedAgentCount)/\(store.builtInAgentTargets.count))"
-                    ))
-                    Spacer()
-                    Button(store.showAllAgents ? store.s("仅已检测", "Detected") : store.s("全部", "All")) {
-                        store.showAllAgents.toggle()
+
+                Section {
+                    ForEach(store.sidebarTargets) { target in
+                        HStack(spacing: 8) {
+                            TargetIconView(target: target, size: 17, dimmed: !target.isDetected)
+                            VStack(alignment: .leading, spacing: 1) {
+                                HStack(spacing: 5) {
+                                    Text(store.targetDisplayName(target))
+                                        .font(.callout)
+                                        .lineLimit(1)
+                                    if target.isBuiltIn && !target.isDetected {
+                                        Text(store.s("未安装", "Not Found"))
+                                            .font(.system(size: 9, weight: .medium))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                }
+                                Text(target.shortPath)
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer()
+                            if !target.isBuiltIn {
+                                Button {
+                                    store.removeCustomTarget(target)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .buttonStyle(.plain)
+                                .help(store.s("移除该目录（不删除文件）", "Remove folder (keeps files on disk)"))
+                            }
+                        }
+                        .padding(.vertical, 2)
                     }
-                    .buttonStyle(.plain)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                } header: {
+                    HStack {
+                        Text(store.s(
+                            "已检测 Agent（\(store.detectedAgentCount)/\(store.builtInAgentTargets.count)）",
+                            "Agents (\(store.detectedAgentCount)/\(store.builtInAgentTargets.count))"
+                        ))
+                        Spacer()
+                        Button(store.showAllAgents ? store.s("仅已检测", "Detected") : store.s("全部", "All")) {
+                            store.showAllAgents.toggle()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    }
                 }
             }
+            .listStyle(.sidebar)
+            .onChange(of: store.multiSelectedSkillIDs) { _, newSelection in
+                if newSelection.count == 1, let only = newSelection.first {
+                    store.selectedSkillID = only
+                }
+            }
+
+            if store.multiSelectedSkillIDs.count > 1 {
+                Divider()
+                bulkActionBar
+            }
         }
-        .listStyle(.sidebar)
+        .confirmationDialog(
+            store.s("批量移至废纸篓？", "Move Selected to Trash?"),
+            isPresented: $showBatchDeleteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(
+                store.s("删除选中的 \(store.multiSelectedSkillIDs.count) 个 Skill", "Trash \(store.multiSelectedSkillIDs.count) Skills"),
+                role: .destructive
+            ) {
+                store.batchDeleteSkills(skillIDs: store.multiSelectedSkillIDs)
+            }
+            Button(store.s("取消", "Cancel"), role: .cancel) {}
+        }
+    }
+
+    private var filterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(SkillFilter.allCases) { filter in
+                    let active = store.activeFilter == filter
+                    Button {
+                        store.activeFilter = filter
+                    } label: {
+                        Text(filterLabel(filter))
+                            .font(.caption2.weight(active ? .semibold : .regular))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(active ? Color.accentColor.opacity(0.2) : Color.secondary.opacity(0.1))
+                            .foregroundStyle(active ? Color.accentColor : Color.secondary)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+        }
+    }
+
+    private func filterLabel(_ filter: SkillFilter) -> String {
+        switch filter {
+        case .all: return store.s("全部", "All")
+        case .linked: return store.s("已链接", "Linked")
+        case .unlinked: return store.s("未链接", "Unlinked")
+        case .uncollected: return store.s("待归集", "Uncollected")
+        case .conflicts: return store.s("冲突", "Conflicts")
+        }
+    }
+
+    private var bulkActionBar: some View {
+        HStack(spacing: 8) {
+            Text(store.s("已选 \(store.multiSelectedSkillIDs.count) 项", "\(store.multiSelectedSkillIDs.count) selected"))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            Spacer()
+            Menu {
+                ForEach(store.sidebarTargets) { target in
+                    Menu(store.targetShortAgentName(target)) {
+                        Button(store.s("批量启用链接", "Link Selected")) {
+                            store.batchToggleLink(skillIDs: store.multiSelectedSkillIDs, target: target, enable: true)
+                        }
+                        Button(store.s("批量停用链接", "Unlink Selected")) {
+                            store.batchToggleLink(skillIDs: store.multiSelectedSkillIDs, target: target, enable: false)
+                        }
+                    }
+                }
+            } label: {
+                Label(store.s("批量链接", "Link"), systemImage: "link")
+                    .font(.caption)
+            }
+            .menuStyle(.borderlessButton)
+
+            Button(role: .destructive) {
+                showBatchDeleteConfirm = true
+            } label: {
+                Image(systemName: "trash")
+                    .font(.caption)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color(nsColor: .controlBackgroundColor))
     }
 }
 
@@ -207,6 +346,12 @@ struct SkillRow: View {
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .help(store.s("包含附属目录或文件", "Contains companion folders or files"))
+                }
+                if skill.hasConflict {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                        .help(store.s("存在同名副本或失效软链", "Has duplicate copy or broken symlink"))
                 }
                 Spacer(minLength: 4)
                 if skill.isCanonical {
@@ -261,6 +406,18 @@ struct SkillDetailView: View {
     @State private var originalText: String = ""
     @State private var showDeleteConfirm: Bool = false
 
+    @State private var pendingFileURL: URL?
+    @State private var showUnsavedAlert: Bool = false
+
+    @State private var createParentDir: URL?
+    @State private var createIsDirectory: Bool = false
+    @State private var createItemName: String = ""
+    @State private var showCreatePrompt: Bool = false
+
+    @State private var renameTargetURL: URL?
+    @State private var renameItemName: String = ""
+    @State private var showRenamePrompt: Bool = false
+
     private var isDirty: Bool { editorText != originalText }
 
     private var selectedNode: SkillFileNode? {
@@ -269,6 +426,11 @@ struct SkillDetailView: View {
 
     private var totalFileCount: Int {
         countFiles(in: fileTree)
+    }
+
+    private var validationIssues: [SkillValidationIssue] {
+        guard selectedFileURL.lastPathComponent == "SKILL.md" else { return [] }
+        return FrontmatterParser.validate(content: editorText, expectedSlug: skill.name, chinese: store.chinese)
     }
 
     var body: some View {
@@ -317,6 +479,73 @@ struct SkillDetailView: View {
                 "Moves \(skill.folderURL.path) to the Trash and removes symlinks pointing to it."
             ))
         }
+        .alert(
+            store.s("有未保存的更改", "Unsaved Changes"),
+            isPresented: $showUnsavedAlert
+        ) {
+            Button(store.s("保存并切换", "Save & Switch")) {
+                store.saveTextFile(selectedFileURL, content: editorText)
+                originalText = editorText
+                refreshTree()
+                if let next = pendingFileURL {
+                    selectedFileURL = next
+                    pendingFileURL = nil
+                }
+            }
+            Button(store.s("放弃更改", "Discard Changes"), role: .destructive) {
+                originalText = editorText
+                if let next = pendingFileURL {
+                    selectedFileURL = next
+                    pendingFileURL = nil
+                }
+            }
+            Button(store.s("取消", "Cancel"), role: .cancel) {
+                pendingFileURL = nil
+            }
+        } message: {
+            Text(store.s(
+                "当前文件 \(selectedFileURL.lastPathComponent) 有未保存内容，是否在切换前保存？",
+                "\(selectedFileURL.lastPathComponent) has unsaved changes. Save before switching?"
+            ))
+        }
+        .alert(
+            createIsDirectory ? store.s("新建文件夹", "New Folder") : store.s("新建文件", "New File"),
+            isPresented: $showCreatePrompt
+        ) {
+            TextField(store.s("名称", "Name"), text: $createItemName)
+            Button(store.s("创建", "Create")) {
+                if let parent = createParentDir,
+                   let created = store.createFileInSkill(parentDir: parent, name: createItemName, isDirectory: createIsDirectory) {
+                    refreshTree()
+                    if !createIsDirectory {
+                        selectedFileURL = created
+                    }
+                }
+                createItemName = ""
+            }
+            Button(store.s("取消", "Cancel"), role: .cancel) {
+                createItemName = ""
+            }
+        }
+        .alert(
+            store.s("重命名", "Rename"),
+            isPresented: $showRenamePrompt
+        ) {
+            TextField(store.s("新名称", "New Name"), text: $renameItemName)
+            Button(store.s("确定", "Rename")) {
+                if let target = renameTargetURL,
+                   let renamed = store.renameFileInSkill(url: target, newName: renameItemName) {
+                    refreshTree()
+                    if selectedFileURL.standardizedFileURL.path == target.standardizedFileURL.path {
+                        selectedFileURL = renamed
+                    }
+                }
+                renameItemName = ""
+            }
+            Button(store.s("取消", "Cancel"), role: .cancel) {
+                renameItemName = ""
+            }
+        }
     }
 
     private var headerSection: some View {
@@ -357,6 +586,18 @@ struct SkillDetailView: View {
             Spacer()
 
             HStack(spacing: 8) {
+                Menu {
+                    Button(store.s("导出为 ZIP…", "Export as ZIP…")) {
+                        store.exportSkillToZip(skill)
+                    }
+                    Button(store.s("复制安装命令", "Copy Install Command")) {
+                        store.copyInstallCommand(for: skill)
+                    }
+                } label: {
+                    Label(store.s("导出", "Export"), systemImage: "square.and.arrow.up")
+                }
+                .help(store.s("打包导出或复制安装命令", "Export as ZIP or copy install command"))
+
                 Button {
                     store.revealInFinder(selectedFileURL)
                 } label: {
@@ -570,15 +811,66 @@ struct SkillDetailView: View {
 
             Divider()
 
+            if !validationIssues.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(validationIssues) { issue in
+                        HStack(spacing: 6) {
+                            Image(systemName: issue.severity == .error ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(issue.severity == .error ? .red : .orange)
+                            Text(issue.message)
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Color.orange.opacity(0.08))
+
+                Divider()
+            }
+
             // Main content area: optional left file tree + right preview/editor
             HStack(spacing: 0) {
                 if showFileSidebar {
                     SkillFileTreeView(
+                        rootURL: skill.folderURL,
                         nodes: fileTree,
-                        selectedURL: $selectedFileURL,
+                        selectedURL: Binding(
+                            get: { selectedFileURL },
+                            set: { nextURL in
+                                guard nextURL.standardizedFileURL.path != selectedFileURL.standardizedFileURL.path else { return }
+                                if isDirty {
+                                    pendingFileURL = nextURL
+                                    showUnsavedAlert = true
+                                } else {
+                                    selectedFileURL = nextURL
+                                }
+                            }
+                        ),
                         chinese: store.chinese,
                         onReveal: { store.revealInFinder($0) },
-                        onOpenExternal: { store.openInDefaultEditor($0) }
+                        onOpenExternal: { store.openInDefaultEditor($0) },
+                        onCreateItem: { parentDir, isDir in
+                            createParentDir = parentDir
+                            createIsDirectory = isDir
+                            createItemName = ""
+                            showCreatePrompt = true
+                        },
+                        onRenameItem: { url in
+                            renameTargetURL = url
+                            renameItemName = url.lastPathComponent
+                            showRenamePrompt = true
+                        },
+                        onDeleteItem: { url in
+                            store.deleteFileInSkill(url: url)
+                            refreshTree()
+                            if selectedFileURL.standardizedFileURL.path == url.standardizedFileURL.path {
+                                selectedFileURL = skill.skillFileURL
+                            }
+                        }
                     )
                     .frame(width: 228)
                     .background(Color(nsColor: .windowBackgroundColor).opacity(0.55))
@@ -776,6 +1068,7 @@ struct TargetToggleCard: View {
         switch state {
         case .linked: return chinese ? "已链接" : "Linked"
         case .linkedOther: return chinese ? "外部链接" : "External"
+        case .broken: return chinese ? "失效软链" : "Broken"
         case .independent: return chinese ? "独立副本" : "Copy"
         case .missing:
             if target.isBuiltIn && !target.isDetected {
@@ -789,6 +1082,7 @@ struct TargetToggleCard: View {
         switch state {
         case .linked: return .green
         case .linkedOther: return .blue
+        case .broken: return .red
         case .independent: return .orange
         case .missing: return .secondary
         }

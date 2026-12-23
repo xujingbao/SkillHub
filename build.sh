@@ -2,8 +2,8 @@
 set -euo pipefail
 
 APP_NAME="SkillHub"
-VERSION="${VERSION:-0.2.0}"
-BUILD_NUM="${BUILD_NUM:-3}"
+VERSION="${VERSION:-0.3.0}"
+BUILD_NUM="${BUILD_NUM:-4}"
 ICON_NAME="AppIconGoldV3"
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$ROOT_DIR/build"

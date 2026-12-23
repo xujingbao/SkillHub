@@ -169,27 +169,64 @@ struct SkillFileNode: Identifiable, Hashable {
 }
 
 struct SkillFileTreeView: View {
+    let rootURL: URL
     let nodes: [SkillFileNode]
     @Binding var selectedURL: URL
     let chinese: Bool
     let onReveal: (URL) -> Void
     let onOpenExternal: (URL) -> Void
+    let onCreateItem: (URL, Bool) -> Void
+    let onRenameItem: (URL) -> Void
+    let onDeleteItem: (URL) -> Void
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(nodes) { node in
-                    FileTreeRow(
-                        node: node,
-                        depth: 0,
-                        selectedURL: $selectedURL,
-                        chinese: chinese,
-                        onReveal: onReveal,
-                        onOpenExternal: onOpenExternal
-                    )
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text(chinese ? "文件" : "FILES")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    onCreateItem(rootURL, false)
+                } label: {
+                    Image(systemName: "doc.badge.plus")
+                        .font(.caption)
                 }
+                .buttonStyle(.plain)
+                .help(chinese ? "新建文件" : "New File")
+
+                Button {
+                    onCreateItem(rootURL, true)
+                } label: {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.caption)
+                }
+                .buttonStyle(.plain)
+                .help(chinese ? "新建文件夹" : "New Folder")
             }
-            .padding(8)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(nodes) { node in
+                        FileTreeRow(
+                            node: node,
+                            depth: 0,
+                            selectedURL: $selectedURL,
+                            chinese: chinese,
+                            onReveal: onReveal,
+                            onOpenExternal: onOpenExternal,
+                            onCreateItem: onCreateItem,
+                            onRenameItem: onRenameItem,
+                            onDeleteItem: onDeleteItem
+                        )
+                    }
+                }
+                .padding(8)
+            }
         }
     }
 }
@@ -201,6 +238,9 @@ private struct FileTreeRow: View {
     let chinese: Bool
     let onReveal: (URL) -> Void
     let onOpenExternal: (URL) -> Void
+    let onCreateItem: (URL, Bool) -> Void
+    let onRenameItem: (URL) -> Void
+    let onDeleteItem: (URL) -> Void
 
     @State private var isExpanded: Bool = true
 
@@ -258,12 +298,30 @@ private struct FileTreeRow: View {
             }
             .buttonStyle(.plain)
             .contextMenu {
+                if node.isDirectory {
+                    Button(chinese ? "在此新建文件…" : "New File Here…") {
+                        onCreateItem(node.url, false)
+                    }
+                    Button(chinese ? "在此新建文件夹…" : "New Folder Here…") {
+                        onCreateItem(node.url, true)
+                    }
+                    Divider()
+                }
                 Button(chinese ? "在访达中显示" : "Show in Finder") {
                     onReveal(node.url)
                 }
                 if !node.isDirectory {
                     Button(chinese ? "用默认应用打开" : "Open with Default App") {
                         onOpenExternal(node.url)
+                    }
+                }
+                if node.name != "SKILL.md" {
+                    Divider()
+                    Button(chinese ? "重命名…" : "Rename…") {
+                        onRenameItem(node.url)
+                    }
+                    Button(chinese ? "移至废纸篓" : "Move to Trash", role: .destructive) {
+                        onDeleteItem(node.url)
                     }
                 }
                 Divider()
@@ -285,7 +343,10 @@ private struct FileTreeRow: View {
                         selectedURL: $selectedURL,
                         chinese: chinese,
                         onReveal: onReveal,
-                        onOpenExternal: onOpenExternal
+                        onOpenExternal: onOpenExternal,
+                        onCreateItem: onCreateItem,
+                        onRenameItem: onRenameItem,
+                        onDeleteItem: onDeleteItem
                     )
                 }
             }
